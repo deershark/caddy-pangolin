@@ -40,6 +40,11 @@ type ModuleConfig struct {
 	// Empty means all sites are local.
 	Sites []string `json:"sites,omitempty"`
 
+	// Include private HTTP(S) site resources in the local resource map,
+	// mapping each resource's fullDomain/alias to its destination and port.
+	// Requires the API key to have permission to list site resources.
+	PrivateResources bool `json:"private_resources,omitempty"`
+
 	// Resolvers are DNS server addresses (port 53 assumed) used to resolve
 	// the Pangolin endpoint instead of the system resolver. Set this when
 	// split-horizon DNS would resolve the endpoint back to this Caddy.
@@ -82,6 +87,7 @@ func (m *ModuleConfig) resolvedConfig() (Config, error) {
 		InitialTimeout:     time.Duration(m.InitialTimeout),
 		InsecureSkipVerify: m.InsecureSkipVerify,
 		AllowHTTP:          m.AllowHTTP,
+		PrivateResources:   m.PrivateResources,
 	}
 	for _, s := range m.Sites {
 		s = strings.ToLower(strings.TrimSpace(repl.ReplaceAll(s, "")))
@@ -169,6 +175,7 @@ func (m *ModuleConfig) cleanup() error {
 //	    org_id <org>
 //	    refresh <duration>
 //	    sites <name...>
+//	    private_resources
 //	    insecure_skip_verify
 //	}
 func (m *ModuleConfig) unmarshalCaddyfile(d *caddyfile.Dispenser) error {
@@ -233,6 +240,11 @@ func (m *ModuleConfig) unmarshalCaddyfile(d *caddyfile.Dispenser) error {
 				return d.ArgErr()
 			}
 			m.Sites = append(m.Sites, args...)
+		case "private_resources":
+			if d.NextArg() {
+				return d.ArgErr()
+			}
+			m.PrivateResources = true
 		case "resolvers":
 			args := d.RemainingArgs()
 			if len(args) == 0 {

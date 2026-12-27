@@ -51,6 +51,8 @@ published from [abs3ntdev/caddy-image](https://github.com/abs3ntdev/caddy-image)
    host (e.g. proxy it or tunnel it — it is a separate listener from the main API).
 2. Create an API key with permission to list resources and targets, scoped to
    your org. The key is used as `Authorization: Bearer <id>.<secret>`.
+   If you enable `private_resources`, the key also needs permission to list
+   (and get) site resources / private resources.
 
 ## Caddyfile example
 
@@ -120,6 +122,7 @@ traffic stays local; external traffic still flows through Pangolin on the VPS.
 | `max_stale` | no | Stop serving a cached snapshot after this age (default: unlimited) |
 | `initial_timeout` | no | Fail Caddy provisioning unless a cache is loaded or the first API sync succeeds within this duration (default: do not wait) |
 | `sites` | no | Site names or niceIds whose targets are locally reachable; targets on other sites are treated as remote (default: all sites local) |
+| `private_resources` | no | Also map enabled private HTTP(S) resources (`mode: http`) from `/v1/org/{org}/private-resources` by their `fullDomain` (falling back to `alias`) to `destination:destinationPort`; requires the API key to be allowed to list site resources (default: off) |
 | `resolvers` | no | DNS server addresses (port 53 assumed) used to resolve the Pangolin endpoint instead of the system resolver — set this when split-horizon DNS would resolve the endpoint back to this Caddy instance |
 | `insecure_skip_verify` | no | Skip TLS verification when talking to the Pangolin API |
 | `allow_http` | no | Explicitly permit an insecure `http://` API endpoint; the API key is sent in cleartext |
@@ -209,6 +212,37 @@ upstream to your VPS directly and override the SNI:
 	}
 ```
 
+## Private HTTP resources
+
+By default only public resources from `GET /v1/org/{org}/resources` are
+mirrored. Enable `private_resources` to also serve private HTTP(S) resources
+(client/internal alias resources) directly on the LAN:
+
+```caddyfile
+(pangolin_cfg) {
+	endpoint https://pangolin-api.example.com
+	api_key {env.PANGOLIN_API_KEY}
+	org_id myorg
+	private_resources
+}
+```
+
+The poller then also calls
+`GET /v1/org/{org}/private-resources?enabled=true` and maps each enabled,
+approved resource with `mode: http` from its `fullDomain` (or `alias` when
+`fullDomain` is empty) to its `destination:destinationPort`. `scheme: https`
+targets use an HTTPS transport, just like public resources. Disabled,
+pending, and non-HTTP modes (host, CIDR, SSH, etc.) are skipped. When `sites`
+is configured, a private resource is considered local if any of its
+`siteNames`/`siteNiceIds` matches; otherwise it is marked remote. Public
+resources take precedence if a private resource uses the same hostname.
+
+The local DNS name must resolve to this Caddy instance and the certificate
+must cover it (for example via a wildcard domain), just like public resources.
+Note that private resources are normally restricted to Pangolin clients; this
+mode intentionally exposes their destination directly to LAN clients that can
+reach this Caddy listener, without Pangolin's SSO/PIN/policy checks.
+
 ## Offline resilience
 
 Every successful sync is persisted to disk under Caddy's data directory
@@ -247,7 +281,9 @@ tells you when the map has gone stale (e.g. API unreachable).
 ## Behavior notes
 
 - Only enabled resources with enabled targets are mapped; disabled ones 404
-  through your normal fallback.
+  through your normal fallback. With `private_resources` enabled, enabled and
+  approved private HTTP(S) resources are mapped as well; disabled, pending,
+  and non-HTTP private resources are ignored.
 - Pangolin health checks are respected: targets marked unhealthy are removed
   from rotation while at least one healthy target remains. If every target of
   a resource is unhealthy, they are all kept (failing loudly beats hiding the

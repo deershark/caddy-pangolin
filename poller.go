@@ -136,6 +136,9 @@ type Config struct {
 	// reachable. Matches site name or niceId, case-insensitive. Empty means
 	// all sites are considered local.
 	Sites []string
+	// PrivateResources includes private HTTP(S) site resources from the
+	// organization, mapping their fullDomain/alias to destination:port.
+	PrivateResources bool
 	// Resolvers are DNS server addresses used to resolve the Pangolin
 	// endpoint, bypassing the system resolver (useful with split-horizon
 	// DNS where the endpoint hostname would resolve back to this Caddy).
@@ -156,12 +159,12 @@ func (c Config) siteAllowed(name, niceID string) bool {
 }
 
 func (c Config) key() string {
-	h := sha256.Sum256(fmt.Appendf(nil, "%s|%s|%s|%s|%s|%s|%v|%v|%s|%s", c.Endpoint, c.APIKey, c.OrgID, c.Refresh, c.MethodRefresh, c.MaxStale, c.InsecureSkipVerify, c.AllowHTTP, strings.Join(c.Sites, ","), strings.Join(c.Resolvers, ",")))
+	h := sha256.Sum256(fmt.Appendf(nil, "%s|%s|%s|%s|%s|%s|%v|%v|%s|%s|%v", c.Endpoint, c.APIKey, c.OrgID, c.Refresh, c.MethodRefresh, c.MaxStale, c.InsecureSkipVerify, c.AllowHTTP, strings.Join(c.Sites, ","), strings.Join(c.Resolvers, ","), c.PrivateResources))
 	return hex.EncodeToString(h[:])
 }
 
 func (c Config) dataKey() string {
-	h := sha256.Sum256(fmt.Appendf(nil, "%s|%s|%s|%s|%s", c.Endpoint, c.APIKey, c.OrgID, strings.Join(c.Sites, ","), strings.Join(c.Resolvers, ",")))
+	h := sha256.Sum256(fmt.Appendf(nil, "%s|%s|%s|%s|%s|%v", c.Endpoint, c.APIKey, c.OrgID, strings.Join(c.Sites, ","), strings.Join(c.Resolvers, ","), c.PrivateResources))
 	return hex.EncodeToString(h[:])
 }
 
@@ -374,6 +377,23 @@ type apiTarget struct {
 	Enabled  bool   `json:"enabled"`
 }
 
+type apiPrivateResource struct {
+	SiteResourceID  int      `json:"siteResourceId"`
+	Name            string   `json:"name"`
+	NiceID          string   `json:"niceId"`
+	Mode            string   `json:"mode"`
+	Scheme          string   `json:"scheme"`
+	SSL             bool     `json:"ssl"`
+	Destination     string   `json:"destination"`
+	DestinationPort int      `json:"destinationPort"`
+	Enabled         bool     `json:"enabled"`
+	Alias           string   `json:"alias"`
+	FullDomain      string   `json:"fullDomain"`
+	Status          string   `json:"status"`
+	SiteNames       []string `json:"siteNames"`
+	SiteNiceIDs     []string `json:"siteNiceIds"`
+}
+
 func (p *poller) fetch(ctx context.Context) (*snapshot, error) {
 	var all []apiResource
 	page := 1
@@ -416,6 +436,7 @@ func (p *poller) fetch(ctx context.Context) (*snapshot, error) {
 		host     string
 		wildcard bool
 		entry    resourceEntry
+		private  bool
 	}
 	var entries []hostEntry
 	for _, r := range all {
@@ -469,22 +490,145 @@ func (p *poller) fetch(ctx context.Context) (*snapshot, error) {
 		})
 	}
 
+	if p.cfg.PrivateResources {
+		privateResources, err := p.fetchPrivateResources(ctx)
+		if err != nil {
+			// Private resources are opt-in and may be unavailable (e.g. the API
+			// key lacks site-resource permissions); keep serving public resources.
+			p.logger.Warn("failed to fetch private resources; continuing with public resources only", zap.Error(err))
+		}
+		for _, r := range privateResources {
+			if !r.Enabled || r.Mode != "http" {
+				continue
+			}
+			if r.Status != "" && r.Status != "approved" {
+				continue
+			}
+			host := r.FullDomain
+			if host == "" {
+				host = r.Alias
+			}
+			host = strings.ToLower(strings.TrimSuffix(host, "."))
+			if host == "" || r.Destination == "" || r.DestinationPort == 0 {
+				continue
+			}
+			if r.DestinationPort < 1 || r.DestinationPort > 65535 {
+				return nil, fmt.Errorf("private resource %d has invalid destination port %d", r.SiteResourceID, r.DestinationPort)
+			}
+			scheme := strings.ToLower(r.Scheme)
+			if scheme == "" {
+				scheme = "http"
+			}
+			if scheme != "http" && scheme != "https" {
+				continue
+			}
+			entry := resourceEntry{}
+			if !p.privateSiteAllowed(r) {
+				entry.Remote = true
+			} else {
+				entry.Backends = []backend{{
+					Dial:  net.JoinHostPort(r.Destination, strconv.Itoa(r.DestinationPort)),
+					HTTPS: scheme == "https",
+				}}
+			}
+			entries = append(entries, hostEntry{
+				host:     strings.TrimPrefix(host, "*."),
+				wildcard: strings.HasPrefix(host, "*."),
+				entry:    entry,
+				private:  true,
+			})
+		}
+	}
+
 	snap := &snapshot{
 		exact:    make(map[string]resourceEntry),
 		wildcard: make(map[string]resourceEntry),
 		updated:  time.Now().UTC(),
 	}
 	for _, e := range entries {
-		if e.wildcard {
-			snap.wildcard[e.host] = e.entry
+		if !e.wildcard {
+			continue
 		}
+		if e.private {
+			if _, exists := snap.wildcard[e.host]; exists {
+				continue
+			}
+		}
+		snap.wildcard[e.host] = e.entry
 	}
 	for _, e := range entries {
-		if !e.wildcard {
-			snap.exact[e.host] = e.entry
+		if e.wildcard {
+			continue
 		}
+		if e.private {
+			if _, exists := snap.exact[e.host]; exists {
+				continue
+			}
+		}
+		snap.exact[e.host] = e.entry
 	}
 	return snap, nil
+}
+
+func (p *poller) fetchPrivateResources(ctx context.Context) ([]apiPrivateResource, error) {
+	var all []apiPrivateResource
+	page := 1
+	for {
+		if page > maxResourcePages {
+			return nil, fmt.Errorf("pangolin api exceeded %d private resource pages", maxResourcePages)
+		}
+		var out apiEnvelope[struct {
+			SiteResources []apiPrivateResource `json:"siteResources"`
+			Pagination    struct {
+				Total    int `json:"total"`
+				Page     int `json:"page"`
+				PageSize int `json:"pageSize"`
+			} `json:"pagination"`
+		}]
+		q := url.Values{"page": {fmt.Sprint(page)}, "pageSize": {"100"}, "enabled": {"true"}}
+		path := fmt.Sprintf("/v1/org/%s/private-resources?%s", url.PathEscape(p.cfg.OrgID), q.Encode())
+		if err := p.get(ctx, path, &out); err != nil {
+			return nil, err
+		}
+		if out.Data.Pagination.Page != 0 && out.Data.Pagination.Page != page {
+			return nil, fmt.Errorf("pangolin api returned private resource page %d while requesting page %d", out.Data.Pagination.Page, page)
+		}
+		if out.Data.Pagination.Total > maxResourcePages*100 {
+			return nil, fmt.Errorf("pangolin api reported too many private resources: %d", out.Data.Pagination.Total)
+		}
+		all = append(all, out.Data.SiteResources...)
+		if len(out.Data.SiteResources) < 100 || len(all) >= out.Data.Pagination.Total {
+			break
+		}
+		page++
+	}
+	return all, nil
+}
+
+func (p *poller) privateSiteAllowed(r apiPrivateResource) bool {
+	if len(p.cfg.Sites) == 0 {
+		return true
+	}
+	n := len(r.SiteNames)
+	if len(r.SiteNiceIDs) > n {
+		n = len(r.SiteNiceIDs)
+	}
+	if n == 0 {
+		return true
+	}
+	for i := 0; i < n; i++ {
+		var name, niceID string
+		if i < len(r.SiteNames) {
+			name = r.SiteNames[i]
+		}
+		if i < len(r.SiteNiceIDs) {
+			niceID = r.SiteNiceIDs[i]
+		}
+		if p.cfg.siteAllowed(name, niceID) {
+			return true
+		}
+	}
+	return false
 }
 
 func compareBackends(a, b backend) int {
